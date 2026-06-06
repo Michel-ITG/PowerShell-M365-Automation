@@ -1,0 +1,184 @@
+<#
+.SYNOPSIS
+    Automates the onboarding process for new employees at GlobalRetail AB in a Hybrid Identity environment.
+
+.DESCRIPTION
+    This production-ready script provisions a new user account in the on-premises Active Directory,
+    adds the user to department-specific security groups, triggers an Azure AD Connect delta sync,
+    waits for the user to appear in Entra ID (Azure AD), and finally assigns an M365 Enterprise license
+    via Microsoft Graph API.
+
+.NOTES
+    Author: Michell
+    Date: 2026-06-06
+    Company: GlobalRetail AB
+    Prerequisites: 
+    - ActiveDirectory PowerShell module
+    - Microsoft.Graph module
+    - An Entra ID App Registration with User.ReadWrite.All and GroupMember.ReadWrite.All permissions (for unattended execution).
+
+.EXAMPLE
+    .\New-GlobalRetailUser.ps1 -FirstName "Anna" -LastName "Svensson" -Department "IT" -Title "System Administrator"
+#>
+
+[CmdletBinding()]
+param (
+    [Parameter(Mandatory=$true, HelpMessage="First name of the employee")]
+    [ValidateNotNullOrEmpty()]
+    [string]$FirstName,
+
+    [Parameter(Mandatory=$true, HelpMessage="Last name of the employee")]
+    [ValidateNotNullOrEmpty()]
+    [string]$LastName,
+
+    [Parameter(Mandatory=$true, HelpMessage="Department for role-based access")]
+    [ValidateSet("IT", "HR", "Sales", "Finance")]
+    [string]$Department,
+
+    [Parameter(Mandatory=$true)]
+    [string]$Title,
+
+    [Parameter(Mandatory=$false)]
+    [string]$LogPath = "C:\Logs\GlobalRetail_Onboarding_$(Get-Date -Format 'yyyyMMdd').log"
+)
+
+# --- Configuration Variables ---
+$DomainSuffix = "globalretail.se"
+$OuPath = "OU=Users,OU=GlobalRetail,DC=globalretail,DC=local"
+$SkuId = "6fd2c87f-b296-42f0-b197-1e91e994b900" # Example SKU ID for Microsoft 365 E3
+$Password = ConvertTo-SecureString "TempPass123!$(Get-Random -Minimum 1000 -Maximum 9999)" -AsPlainText -Force
+
+# --- Helper Functions ---
+
+function Write-Log {
+    <#
+    .SYNOPSIS
+        Custom logging function to ensure all actions and errors are traceable.
+    #>
+    param (
+        [string]$Message,
+        [ValidateSet("INFO", "WARN", "ERROR", "SUCCESS")]
+        [string]$Level = "INFO"
+    )
+    $Timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $LogEntry = "[$Timestamp] [$Level] $Message"
+    
+    # Output to console with colors for readability
+    switch ($Level) {
+        "INFO"    { Write-Host $LogEntry -ForegroundColor Cyan }
+        "WARN"    { Write-Host $LogEntry -ForegroundColor Yellow }
+        "ERROR"   { Write-Host $LogEntry -ForegroundColor Red }
+        "SUCCESS" { Write-Host $LogEntry -ForegroundColor Green }
+    }
+
+    # Append to log file, creating the directory if it doesn't exist
+    $LogDir = Split-Path $LogPath
+    if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out-Null }
+    Add-Content -Path $LogPath -Value $LogEntry
+}
+
+# --- Main Execution Block ---
+
+try {
+    Write-Log -Message "Starting onboarding process for $FirstName $LastName ($Department)"
+
+    # 1. Construct Identity Attributes
+    # Methodology: Standardizing UPN and SamAccountName formats to ensure consistency.
+    $UPN = "$($FirstName.ToLower()).$($LastName.ToLower())@$DomainSuffix"
+    $SamAccountName = ($FirstName.Substring(0,1) + $LastName).ToLower()
+    
+    if ($SamAccountName.Length -gt 20) {
+        $SamAccountName = $SamAccountName.Substring(0, 20) # SAMAccountName has a 20 character limit in AD
+    }
+
+    # 2. Local Active Directory Provisioning
+    Write-Log -Message "Checking if user $SamAccountName already exists in Local AD..."
+    $ExistingUser = Get-ADUser -Filter "SamAccountName -eq '$SamAccountName'" -ErrorAction SilentlyContinue
+    
+    if ($ExistingUser) {
+        throw "User with SamAccountName '$SamAccountName' already exists. Aborting to prevent conflicts."
+    }
+
+    Write-Log -Message "Creating Local AD Account: $UPN"
+    $ADUserParams = @{
+        Name                  = "$FirstName $LastName"
+        GivenName             = $FirstName
+        Surname               = $LastName
+        SamAccountName        = $SamAccountName
+        UserPrincipalName     = $UPN
+        Path                  = $OuPath
+        AccountPassword       = $Password
+        Enabled               = $true
+        PasswordNeverExpires  = $false
+        ChangePasswordAtLogon = $true
+        Department            = $Department
+        Title                 = $Title
+    }
+    New-ADUser @ADUserParams
+
+    # 3. On-Premises Role-Based Access Control (RBAC)
+    $GroupName = "SG_GlobalRetail_$Department"
+    Write-Log -Message "Adding user to department group: $GroupName"
+    
+    $Group = Get-ADGroup -Filter "Name -eq '$GroupName'" -ErrorAction SilentlyContinue
+    if ($Group) {
+        Add-ADGroupMember -Identity $GroupName -Members $SamAccountName
+        Write-Log -Message "Successfully added to $GroupName" -Level "SUCCESS"
+    } else {
+        Write-Log -Message "Security group $GroupName not found in AD. Skipping." -Level "WARN"
+    }
+
+    # 4. Trigger and Await Azure AD Connect Synchronization
+    # Methodology: In a hybrid setup, local AD is the source of authority. We must wait for Entra ID to sync.
+    Write-Log -Message "Triggering AD Sync Delta cycle..."
+    Invoke-Command -ComputerName "ADSyncServer01" -ScriptBlock { Start-ADSyncSyncCycle -PolicyType Delta }
+
+    Write-Log -Message "Waiting for Entra ID (Azure AD) synchronization (Max 5 minutes)..."
+    $SyncComplete = $false
+    $RetryCount = 0
+    $MaxRetries = 10
+
+    # Assume authentication to Graph is handled via Managed Identity or pre-authenticated session
+    # Connect-MgGraph -ClientId $AppId -TenantId $TenantId -CertificateThumbprint $CertThumbprint
+    
+    while (-not $SyncComplete -and $RetryCount -lt $MaxRetries) {
+        Start-Sleep -Seconds 30
+        $GraphUser = Get-MgUser -UserId $UPN -ErrorAction SilentlyContinue
+        
+        if ($GraphUser) {
+            $SyncComplete = $true
+            Write-Log -Message "User $UPN successfully synced to Entra ID." -Level "SUCCESS"
+        } else {
+            $RetryCount++
+            Write-Log -Message "User not found in Entra ID yet. Attempt $RetryCount of $MaxRetries..."
+        }
+    }
+
+    if (-not $SyncComplete) {
+        throw "Entra ID synchronization timed out. Please check AD Connect logs."
+    }
+
+    # 5. Microsoft 365 License Assignment
+    # Methodology: Assigning specific SKUs required for enterprise productivity using Graph API.
+    Write-Log -Message "Assigning M365 Enterprise License (SKU: $SkuId)..."
+    
+    $LicenseParams = @{
+        AddLicenses = @(
+            @{ SkuId = $SkuId }
+        )
+        RemoveLicenses = @()
+    }
+    Set-MgUserLicense -UserId $GraphUser.Id -BodyParameter $LicenseParams
+    Write-Log -Message "License assigned successfully." -Level "SUCCESS"
+
+    Write-Log -Message "Onboarding process completed successfully for $UPN." -Level "SUCCESS"
+
+} catch {
+    # Global Error Handling
+    # Methodology: Catching terminating errors, logging the exact line and exception for easy troubleshooting.
+    $ErrorMessage = $_.Exception.Message
+    $LineNumber = $_.InvocationInfo.ScriptLineNumber
+    Write-Log -Message "Process failed at line $LineNumber. Error: $ErrorMessage" -Level "ERROR"
+    
+    # Depending on requirements, you could add rollback logic here (e.g., Remove-ADUser)
+}
